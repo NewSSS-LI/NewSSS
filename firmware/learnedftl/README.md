@@ -52,6 +52,20 @@ FIO가 끝나고 2초가 지나면 UART에 통계가 출력됩니다.
 
 문제가 없으면 `LFTL_SHADOW_CHECK`를 `0`으로 되돌리고 다시 빌드한 뒤 성능을 측정하세요. Shadow 검사가 켜져 있으면 측정값이 왜곡됩니다.
 
+## Translation line 확보 방식과 GC 시작 조건 (2026-12-22)
+
+GC 시작 조건과 victim, GC 범위는 논문(Section III-E2)을 따릅니다. 논문에는 translation page를 어디에 얼마나 두는지와 임계값 수치가 없어서, 그 부분은 [LearnedFTL 저자 레포](https://github.com/astlxmu/LearnedFTL)([`ld-tpftl.c`](https://github.com/astlxmu/LearnedFTL/blob/main/hw/femu/bbssd/ld-tpftl.c))의 방식과 값을 썼습니다.
+
+- **Translation page:** translation line을 미리 예약하지 않습니다(예전에는 3개 고정). translation page의 현재 line을 data와 같은 free line list에서 필요할 때 가져옵니다(레포의 `trans_wp`). translation GC는 모든 translation line의 live translation page를 새 line 하나로 옮기고 옛 line을 free list에 돌려줍니다(레포의 `batch_gtd_do_gc`).
+- **GC 시작:** 그룹이 새 line이 필요할 때 아래 순서로 판단합니다(`AllocSlice`).
+  1. 그 그룹이 line을 5개(`LFTL_GC_LINE_THRESHOLD`) 가졌으면 free line 수와 상관없이 그 그룹을 GC합니다(논문의 그룹 임계값).
+  2. 아니면 free line이 3개 미만(`LFTL_GC_FREE_LINE_THRESHOLD`)일 때 GC합니다(논문의 "free block이 없을 때"). translation line이 5개 이상이면 translation GC, 아니면 invalid page가 가장 많은 그룹을 GC합니다(논문의 victim). free line을 3개 남겨 두는 것은 GC가 항상 옮겨 쓸 line을 갖게 하려는 것으로, GreedyFTL, DFTL의 free superblock 임계값과 같은 역할입니다.
+  3. 둘 다 아니면 free line을 하나 가져옵니다.
+- **GC 범위와 재학습:** 그룹 GC는 그 그룹의 line 전부에서 valid page를 새 line으로 옮기고, 그룹의 translation page 하나를 다시 쓰고, 그룹 모델 전체를 다시 학습합니다.
+- **임계값:** 5와 3은 저자 레포 값(`gc_threshold`, `free_line_threshold`)입니다.
+- **저자 레포와 다른 점:** 저자 레포(`should_do_gc_v3`)는 translation line이 5개가 되면 free line 수와 상관없이 translation GC를 합니다. free line이 3개 미만일 때는 다 찬 순서로 첫 line(주인 그룹이 line 2개 이상)을 골라 대개 그 line 하나만 옮기고, 옮긴 page가 많은 범위만 다시 학습합니다(`line_do_gc`, `TRAIN_THRESHOLD`). 또 translation page 할당(`TpAllocSlice`)은 그룹 GC 안에서도 불리므로 translation GC만 합니다(재귀 방지). free line이 적을 때 translation line이 2개 이상이면 모읍니다. translation line은 32개(`LFTL_TP_MAX_LINES`, bookkeeping 한도)가 되면 free line이 많아도 모읍니다.
+- **확인:** PC 시뮬레이터(256 line, 2048 line) 통과(데이터 정합성 PASS, `modelRejected 0`). 보드(32GB 모드)에서 32GB 순차 쓰기 뒤 16KB random write 6GB를 fio verify로 확인해 오류 0(그룹 GC 1,085회, `modelRejected 0`).
+
 ## 측정 권장안
 
 기존 조건(`bs=128k`, 2GB)은 요청 하나가 8개 슬라이스라 모델 효과가 잘 드러나지 않습니다. 논문의 효과를 보려면 작은 블록과 넓은 범위가 필요합니다.
