@@ -48,7 +48,8 @@
 #define LFTL_CMT_CAPACITY				32768
 #endif
 
-// A group holding this many lines is collected (paper/repo gc_threshold).
+// A group holding this many lines is collected (the paper's group threshold;
+// the value is the authors' repo gc_threshold, the paper gives none).
 #ifndef LFTL_GC_LINE_THRESHOLD
 #define LFTL_GC_LINE_THRESHOLD			5
 #endif
@@ -64,12 +65,18 @@
 #define LFTL_GROUP_SPAN					3776
 #endif
 
-// GC trigger of the authors' repo (astlxmu/LearnedFTL, hw/femu/bbssd/ld-tpftl.c,
-// free_line_threshold = 3, gc_threshold = 5): a writer that needs a new line takes
-// it from the free list while at least this many lines are free. Below that, GC
-// runs first: the writer's own group if it holds LFTL_GC_LINE_THRESHOLD lines, else
-// the translation lines if they hold that many, else the group with the most
-// reclaimable pages. A group may hold any number of lines while lines are free.
+// GC trigger of the paper (Section III-E2): GC runs when there is no free block or
+// when a group's blocks reach a threshold. When a group needs a new line:
+//   1. it holds LFTL_GC_LINE_THRESHOLD lines: GC that group, whatever the number of
+//      free lines (the group threshold);
+//   2. else, below LFTL_GC_FREE_LINE_THRESHOLD free lines ("no free block", with a
+//      few lines kept so GC always has a destination, as the free superblock
+//      threshold of GreedyFTL and DFTL): GC the translation lines if they hold
+//      LFTL_GC_LINE_THRESHOLD lines, else the group with the most invalid pages
+//      (the paper's victim);
+//   3. else take a free line.
+// The thresholds are the authors' repo values (free_line_threshold = 3,
+// gc_threshold = 5); the paper gives none.
 #ifndef LFTL_GC_FREE_LINE_THRESHOLD
 #define LFTL_GC_FREE_LINE_THRESHOLD		3
 #endif

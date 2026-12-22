@@ -508,13 +508,13 @@ static unsigned int AllocSlice(unsigned int g)
 			ReclaimIfEmpty(g, closed);
 		}
 
-		// The repo's trigger (should_do_gc_v3). GC can leave this group with a
-		// usable line, so re-evaluate after it.
-		if(m->freeLineCnt < LFTL_GC_FREE_LINE_THRESHOLD)
+		// The paper's trigger (see LFTL_GC_FREE_LINE_THRESHOLD). GC can leave this
+		// group with a usable line, so re-evaluate after it.
+		if(group->lineCnt >= LFTL_GC_LINE_THRESHOLD)
+			GcGroup(g);
+		else if(m->freeLineCnt < LFTL_GC_FREE_LINE_THRESHOLD)
 		{
-			if(group->lineCnt >= LFTL_GC_LINE_THRESHOLD)
-				GcGroup(g);
-			else if(m->tpLineCnt >= LFTL_GC_LINE_THRESHOLD)
+			if(m->tpLineCnt >= LFTL_GC_LINE_THRESHOLD)
 				TpCollect();
 			else
 				GcGroup(SelectVictimGroup(g));
