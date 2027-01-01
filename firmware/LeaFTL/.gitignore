@@ -1,0 +1,15 @@
+/include/
+/lib/
+*.bit
+*.elf
+*.map
+*.o
+*.exe
+*.pdb
+__pycache__/
+/p1/*.csv
+/p1/*.txt
+/p1/learnedftl.py
+/p1/datacache.py
+/tests/*.txt
+dfx_runtime.txt
