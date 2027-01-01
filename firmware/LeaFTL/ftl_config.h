@@ -62,7 +62,7 @@ enum {
 //checks NSC connection, initializes base address
 #ifdef	XPAR_T4NFC_HLPER_7_BASEADDR
 #define NSC_7_CONNECTED	1
-#define NSC_7_UCODEADDR XPAR_AXI_BRAM_CTRL_7_S_AXI_BASEADDR
+#define NSC_7_UCODEADDR XPAR_AXI_BRAM_CTRL_7_BASEADDR
 #define NSC_7_BASEADDR	XPAR_T4NFC_HLPER_7_BASEADDR
 #else
 #define NSC_7_CONNECTED	0
@@ -71,7 +71,7 @@ enum {
 #endif
 #ifdef	XPAR_T4NFC_HLPER_6_BASEADDR
 #define NSC_6_CONNECTED	1
-#define NSC_6_UCODEADDR XPAR_AXI_BRAM_CTRL_6_S_AXI_BASEADDR
+#define NSC_6_UCODEADDR XPAR_AXI_BRAM_CTRL_6_BASEADDR
 #define NSC_6_BASEADDR	XPAR_T4NFC_HLPER_6_BASEADDR
 #else
 #define NSC_6_CONNECTED	0
@@ -80,7 +80,7 @@ enum {
 #endif
 #ifdef	XPAR_T4NFC_HLPER_5_BASEADDR
 #define NSC_5_CONNECTED	1
-#define NSC_5_UCODEADDR XPAR_AXI_BRAM_CTRL_5_S_AXI_BASEADDR
+#define NSC_5_UCODEADDR XPAR_AXI_BRAM_CTRL_5_BASEADDR
 #define NSC_5_BASEADDR	XPAR_T4NFC_HLPER_5_BASEADDR
 #else
 #define NSC_5_CONNECTED	0
@@ -89,7 +89,7 @@ enum {
 #endif
 #ifdef	XPAR_T4NFC_HLPER_4_BASEADDR
 #define NSC_4_CONNECTED	1
-#define NSC_4_UCODEADDR XPAR_AXI_BRAM_CTRL_4_S_AXI_BASEADDR
+#define NSC_4_UCODEADDR XPAR_AXI_BRAM_CTRL_4_BASEADDR
 #define NSC_4_BASEADDR	XPAR_T4NFC_HLPER_4_BASEADDR
 #else
 #define NSC_4_CONNECTED	0
@@ -98,7 +98,7 @@ enum {
 #endif
 #ifdef	XPAR_T4NFC_HLPER_3_BASEADDR
 #define NSC_3_CONNECTED	1
-#define NSC_3_UCODEADDR XPAR_AXI_BRAM_CTRL_3_S_AXI_BASEADDR
+#define NSC_3_UCODEADDR XPAR_AXI_BRAM_CTRL_3_BASEADDR
 #define NSC_3_BASEADDR	XPAR_T4NFC_HLPER_3_BASEADDR
 #else
 #define NSC_3_CONNECTED	0
@@ -107,7 +107,7 @@ enum {
 #endif
 #ifdef	XPAR_T4NFC_HLPER_2_BASEADDR
 #define NSC_2_CONNECTED	1
-#define NSC_2_UCODEADDR XPAR_AXI_BRAM_CTRL_2_S_AXI_BASEADDR
+#define NSC_2_UCODEADDR XPAR_AXI_BRAM_CTRL_2_BASEADDR
 #define NSC_2_BASEADDR	XPAR_T4NFC_HLPER_2_BASEADDR
 #else
 #define NSC_2_CONNECTED	0
@@ -116,7 +116,7 @@ enum {
 #endif
 #ifdef	XPAR_T4NFC_HLPER_1_BASEADDR
 #define NSC_1_CONNECTED	1
-#define NSC_1_UCODEADDR XPAR_AXI_BRAM_CTRL_1_S_AXI_BASEADDR
+#define NSC_1_UCODEADDR XPAR_AXI_BRAM_CTRL_1_BASEADDR
 #define NSC_1_BASEADDR	XPAR_T4NFC_HLPER_1_BASEADDR
 #else
 #define NSC_1_CONNECTED	0
@@ -125,7 +125,7 @@ enum {
 #endif
 #ifdef	XPAR_T4NFC_HLPER_0_BASEADDR
 #define NSC_0_CONNECTED	1
-#define NSC_0_UCODEADDR XPAR_AXI_BRAM_CTRL_0_S_AXI_BASEADDR
+#define NSC_0_UCODEADDR XPAR_AXI_BRAM_CTRL_0_BASEADDR
 #define NSC_0_BASEADDR	XPAR_T4NFC_HLPER_0_BASEADDR
 #else
 #define NSC_0_CONNECTED	0
@@ -135,6 +135,7 @@ enum {
 
 //number of connected (=AXI mapped) NSC
 #define NUMBER_OF_CONNECTED_CHANNEL (NSC_7_CONNECTED + NSC_6_CONNECTED + NSC_5_CONNECTED + NSC_4_CONNECTED + NSC_3_CONNECTED + NSC_2_CONNECTED + NSC_1_CONNECTED + NSC_0_CONNECTED)
+
 
 //--------------------------------
 //NAND flash memory specifications
@@ -257,20 +258,5 @@ extern T4REGS chCtlReg[USER_CHANNELS];
 extern char micron_nand_type;
 extern unsigned int BYTES_PER_SPARE_REGION_OF_NAND_ROW;
 extern unsigned int EXTENDED_BLOCKS_PER_LUN;
-
-//------------------------------------------------------------------
-// Experiment mode (issue #3). 0: the whole board, as before. N: expose N GB to
-// the host and use only the physical space LearnedFTL uses for that size, so all
-// FTLs are compared on the same flash (the LearnedFTL paper evaluates a 32GB
-// SSD). Set with -DEXP_LOGICAL_GB=32 or here.
-//------------------------------------------------------------------
-#ifndef EXP_LOGICAL_GB
-#define EXP_LOGICAL_GB					0
-#endif
-
-// LearnedFTL needs one line (one block per die) per group of 3776 slices plus the
-// whole board's spare ratio, 2048 lines for 1999 groups: 570 blocks per die at 32GB.
-#define EXP_LFTL_GROUP_SPAN				3776
-#define EXP_USER_BLOCKS_PER_DIE			((((EXP_LOGICAL_GB * 65536 + EXP_LFTL_GROUP_SPAN - 1) / EXP_LFTL_GROUP_SPAN) * 2048 + 1998) / 1999)
 
 #endif /* FTL_CONFIG_H_ */

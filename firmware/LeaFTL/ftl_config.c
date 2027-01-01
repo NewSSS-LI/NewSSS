@@ -1,3 +1,7 @@
+#include "lea.h"
+#include "dma_region.h"
+#include "persist.h"
+#include <stdio.h>
 //////////////////////////////////////////////////////////////////////////////////
 // ftl_config.c for Cosmos+ OpenSSD
 // Copyright (c) 2017 Hanyang University ENC Lab.
@@ -48,17 +52,15 @@
 
 
 #include <assert.h>
-#include <stdio.h>
 #include "xil_printf.h"
 #include "memory_map.h"
-#include "leaftl_cosmos.h"
 #include "t4nsc_ucode.h"
 #include "nsc_driver.h"
 
 unsigned int storageCapacity_L;
 T4REGS chCtlReg[USER_CHANNELS];
 char micron_nand_type = NAND_TYPE_NONE;
-static const char nand_id[NUM_NAND_MODULE][6] = 
+static const char nand_id[NUM_NAND_MODULE][6] =
 {
    {0x2C, 0x84, 0x44, 0x34, 0xAA, 0x00},
    {0x2C, 0x84, 0x64, 0x54, 0xA9, 0x00}
@@ -70,32 +72,32 @@ unsigned int EXTENDED_BLOCKS_PER_LUN;
 void InitFTL()
 {
 	CheckConfigRestriction();
+    _Static_assert(USER_DIES==16 && USER_CHANNELS==8 && USER_WAYS==2,"8C2W");
+    _Static_assert(SLICES_PER_SSD==LSAS && SLICES_PER_BLOCK==256,"geometry");
+    _Static_assert(BYTES_PER_DATA_REGION_OF_SLICE==16384 && BYTES_PER_SPARE_REGION_OF_SLICE==256,"slice");
+    _Static_assert(FTL_MANAGEMENT_END_ADDR<0x24000000u,"DDR overlap");
+    _Static_assert(DATA_BUFFER_BASE_ADDR==BURST_BASE && TEMPORARY_DATA_BUFFER_BASE_ADDR==BURST_END,"host DMA aperture");
+    lea_init(); if(MON.fail){for(;;){}}
+    /* Single core. Keep the host DMA aperture non-cacheable. */
+    asm volatile("dsb sy" ::: "memory");
+    *(volatile unsigned*)0xf00200=0x4e433332;
 
 	InitChCtlReg();
 	InitReqPool();
 	InitDependencyTable();
 	InitReqScheduler();
 	InitNandArray();
-	InitAddressMap();
 	InitDataBuf();
-	InitGcVictimMap();
+    InitGcVictimMap();
+    InitAddressMap();
 
-	storageCapacity_L = (MB_PER_SSD - (MB_PER_MIN_FREE_BLOCK_SPACE + mbPerbadBlockSpace + MB_PER_OVER_PROVISION_BLOCK_SPACE)) * ((1024*1024) / BYTES_PER_NVME_BLOCK);
-#if EXP_LOGICAL_GB
-	storageCapacity_L = EXP_LOGICAL_GB * 1024 * ((1024*1024) / BYTES_PER_NVME_BLOCK);
-#endif
+	storageCapacity_L = (MB_PER_SSD - 256*MB_PER_BLOCK - (MB_PER_MIN_FREE_BLOCK_SPACE + mbPerbadBlockSpace + MB_PER_OVER_PROVISION_BLOCK_SPACE)) * ((1024*1024) / BYTES_PER_NVME_BLOCK);
 
-	if(!LeaFtlCosmosInit((storageCapacity_L+NVME_BLOCKS_PER_SLICE-1U)/NVME_BLOCKS_PER_SLICE))
-	{
-		xil_printf("[ LeaFTL initialization FAILED; namespace not started. ]\r\n");
-		for(;;) { /* Never silently run DFTL after failed learned initialization. */ }
-	}
-	if(LeaFtlCosmosActive())
-		xil_printf("[ FTL: LeaFTL gamma=%u; mapping cache %u bytes. ]\r\n",LEAFTL_GAMMA,LEAFTL_MAPPING_CACHE_BYTES);
-	else
-		xil_printf("[ FTL: DFTL baseline. ]\r\n");
-
-	xil_printf("[ storage capacity %d MB ]\r\n", storageCapacity_L / ((1024*1024) / BYTES_PER_NVME_BLOCK));
+	_Static_assert(EXP_LOGICAL_GB==32 && BYTES_PER_NVME_BLOCK==4096,"fio-check");
+    const unsigned limit=EXP_LOGICAL_GB*(1073741824u/BYTES_PER_NVME_BLOCK);
+    if(storageCapacity_L<limit)halt_ftl(70);
+    storageCapacity_L=limit;
+    xil_printf("[ storage capacity %d MB ]\r\n", storageCapacity_L / ((1024*1024) / BYTES_PER_NVME_BLOCK));
 	xil_printf("[ ftl configuration complete. ]\r\n");
 }
 
@@ -192,7 +194,7 @@ void InitNandArray()
     SyncAllLowLevelReqDone();
 
     unsigned char* idData = (unsigned char*)(TEMPORARY_PAY_LOAD_ADDR + 16);
-    V2FReadIdSync(&chCtlReg[0], 0, idData);
+    V2FReadIdSync(&chCtlReg[0], 0, (unsigned int*)idData);
 
     for (int j = 0; j < NUM_NAND_MODULE;j ++)
     {
@@ -203,6 +205,9 @@ void InitNandArray()
         }
     }
 
+    if(micron_nand_type != MT29F256G08CEECB){
+        xil_printf("NW657 required - stopped"); for(;;){}
+    }
     if(micron_nand_type == MT29F128G08CBCEB)
     {
         BYTES_PER_SPARE_REGION_OF_NAND_ROW = 2208;
@@ -258,8 +263,11 @@ void InitNandArray()
 		{
 			int j;
 			unsigned char* idData = (unsigned char*)(TEMPORARY_PAY_LOAD_ADDR + 16);
-			V2FReadIdSync(&chCtlReg[i], k, idData);			
-			printf("Ch %d Way %d ReadId: ", i, k);
+			V2FReadIdSync(&chCtlReg[i], k, (unsigned int*)idData);
+			if(memcmp(idData,nand_id[MT29F256G08CEECB],6)){
+                xil_printf("NAND ID mismatch ch %d way %d",i,k); for(;;){}
+            }
+            MON.ids++; printf("Ch %d Way %d ReadId: ", i, k);
 			for (j = 0; j < 6;j ++)
 				printf("%x ", idData[j]);
 			printf("\r\n");

@@ -60,6 +60,7 @@
 
 
 
+#include "dma_region.h"
 #include "xil_cache.h"
 #include "xil_exception.h"
 #include "xil_mmu.h"
@@ -92,7 +93,9 @@ int main()
 	{
 		if (u < 0x2)
 			Xil_SetTlbAttributes(u * MB, 0xC1E); // cached & buffered
-		else if (u < 0x180)
+		else if (u >= BURST_BASE/MB && u < BURST_END/MB)
+            Xil_SetTlbAttributes(u * MB, NORM_NONCACHE);
+        else if (u < 0x180)
 			Xil_SetTlbAttributes(u * MB, 0xC12); // uncached & nonbuffered
 		else if (u < 0x400)
 			Xil_SetTlbAttributes(u * MB, 0xC1E); // cached & buffered
