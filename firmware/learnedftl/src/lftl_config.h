@@ -65,18 +65,35 @@
 #define LFTL_GROUP_SPAN					3776
 #endif
 
-// GC trigger of the paper (Section III-E2): GC runs when there is no free block or
-// when a group's blocks reach a threshold. When a group needs a new line:
-//   1. it holds LFTL_GC_LINE_THRESHOLD lines: GC that group, whatever the number of
-//      free lines (the group threshold);
-//   2. else, below LFTL_GC_FREE_LINE_THRESHOLD free lines ("no free block", with a
-//      few lines kept so GC always has a destination, as the free superblock
-//      threshold of GreedyFTL and DFTL): GC the translation lines if they hold
-//      LFTL_GC_LINE_THRESHOLD lines, else the group with the most invalid pages
-//      (the paper's victim);
-//   3. else take a free line.
-// The thresholds are the authors' repo values (free_line_threshold = 3,
-// gc_threshold = 5); the paper gives none.
+// GC of the paper (Section III-D): "When there are no empty flash blocks or the
+// cumulative number of flash blocks allocated to this GTD entry group reaches a
+// threshold, GC is performed on the GTD entry group with the most invalid data
+// pages." (The code calls a superblock a "line", as the authors' repo does.)
+// When a group needs a new superblock (AllocSlice):
+//   1. it holds LFTL_GC_LINE_THRESHOLD superblocks: GC the group with the most
+//      invalid pages, whatever the number of free superblocks (the group
+//      threshold). Once per allocation: if another group was collected, this
+//      group goes on to step 2/3;
+//   2. else, below LFTL_GC_FREE_LINE_THRESHOLD free superblocks ("no empty flash
+//      blocks"): GC the translation superblocks if they hold
+//      LFTL_GC_LINE_THRESHOLD superblocks, else the group with the most invalid
+//      pages among the groups that give a superblock back (see
+//      SelectVictimGroup);
+//   3. else take a free superblock.
+// Not in the paper, and how this code fills the gap:
+//   - the threshold values: the authors' repo values (free_line_threshold = 3,
+//     gc_threshold = 5);
+//   - "no empty blocks" is read as fewer than 3 free superblocks, so GC always
+//     has a superblock to write to, as the free superblock threshold of
+//     GreedyFTL and DFTL;
+//   - where translation pages live and how they are collected: the repo's way
+//     (trans_wp, batch_gtd_do_gc), see LFTL_TP_MAX_LINES and TpCollect;
+//   - what the group does after a threshold GC of another group: it takes a
+//     superblock;
+//   - under a free superblock shortage, a group with one superblock is not a
+//     victim (its GC frees no superblock);
+//   - a closed superblock without valid pages is freed at once, without GC
+//     (ReclaimIfEmpty).
 #ifndef LFTL_GC_FREE_LINE_THRESHOLD
 #define LFTL_GC_FREE_LINE_THRESHOLD		3
 #endif

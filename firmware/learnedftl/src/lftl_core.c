@@ -468,15 +468,22 @@ static unsigned int InvalidSlices(unsigned int g)
 	return invalid;
 }
 
-// Free lines are short and group "writer" needs space. Collect whichever group
-// reclaims the most: a group holding several lines gives lines back, the writer
-// itself at least gets room in its own line.
-static unsigned int SelectVictimGroup(unsigned int writer)
+// The paper's victim is the group with the most invalid pages (Section III-D),
+// for both triggers. Group "writer" is the one that needs space.
+//   anyGroup = 1 (the group threshold): every group is a candidate.
+//   anyGroup = 0 (free superblocks are short): only groups whose GC gives a
+//     superblock back, i.e. that hold at least two superblocks, plus the writer,
+//     whose GC at least gives it room in its own superblock. A group with one
+//     superblock takes a free superblock and returns one, so collecting it
+//     cannot raise the free superblock count, and picking such groups again and
+//     again would run out of free superblocks. Not in the paper: there a group's
+//     blocks are not a single unit, and it does not say how to avoid this.
+static unsigned int SelectVictimGroup(unsigned int writer, unsigned int anyGroup)
 {
 	unsigned int g, best = writer, bestInvalid = InvalidSlices(writer);
 
 	for(g = 0; g < m->numGroups; g++)
-		if(m->group[g].lineCnt >= 2)
+		if(anyGroup || (m->group[g].lineCnt >= 2))
 		{
 			unsigned int invalid = InvalidSlices(g);
 
@@ -496,7 +503,7 @@ static unsigned int SelectVictimGroup(unsigned int writer)
 static unsigned int AllocSlice(unsigned int g)
 {
 	LFTL_GROUP *group = &m->group[g];
-	unsigned int line, vsa;
+	unsigned int line, vsa, groupGcDone = 0;
 
 	while((group->curLine == LFTL_LINE_NONE) || (m->line[group->curLine].wp == LFTL_SLICES_PER_LINE))
 	{
@@ -509,15 +516,22 @@ static unsigned int AllocSlice(unsigned int g)
 		}
 
 		// The paper's trigger (see LFTL_GC_FREE_LINE_THRESHOLD). GC can leave this
-		// group with a usable line, so re-evaluate after it.
-		if(group->lineCnt >= LFTL_GC_LINE_THRESHOLD)
-			GcGroup(g);
+		// group with a usable superblock, so re-evaluate after it.
+		// The group threshold runs one GC per allocation. The victim may be another
+		// group, and this group then takes a superblock as usual; the paper does not
+		// say what the group does after such a GC, and repeating the GC until this
+		// group is picked would collect groups that do not need it.
+		if((group->lineCnt >= LFTL_GC_LINE_THRESHOLD) && !groupGcDone)
+		{
+			GcGroup(SelectVictimGroup(g, 1));
+			groupGcDone = 1;
+		}
 		else if(m->freeLineCnt < LFTL_GC_FREE_LINE_THRESHOLD)
 		{
 			if(m->tpLineCnt >= LFTL_GC_LINE_THRESHOLD)
 				TpCollect();
 			else
-				GcGroup(SelectVictimGroup(g));
+				GcGroup(SelectVictimGroup(g, 0));
 		}
 		else
 		{
