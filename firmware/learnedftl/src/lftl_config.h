@@ -48,7 +48,8 @@
 #define LFTL_CMT_CAPACITY				32768
 #endif
 
-// A group holding this many lines is collected (paper/repo gc_threshold).
+// A group holding this many lines is collected (the paper's group threshold;
+// the value is the authors' repo gc_threshold, the paper gives none).
 #ifndef LFTL_GC_LINE_THRESHOLD
 #define LFTL_GC_LINE_THRESHOLD			5
 #endif
@@ -64,9 +65,38 @@
 #define LFTL_GROUP_SPAN					3776
 #endif
 
-// When free lines drop to this count, collect the group with the most
-// reclaimable pages. Must stay >= 1: GC itself consumes one free line.
-#define LFTL_GC_FREE_LINE_WATERMARK		4
+// GC of the paper (Section III-D): "When there are no empty flash blocks or the
+// cumulative number of flash blocks allocated to this GTD entry group reaches a
+// threshold, GC is performed on the GTD entry group with the most invalid data
+// pages." (The code calls a superblock a "line", as the authors' repo does.)
+// When a group needs a new superblock (AllocSlice):
+//   1. it holds LFTL_GC_LINE_THRESHOLD superblocks: GC the group with the most
+//      invalid pages, whatever the number of free superblocks (the group
+//      threshold). Once per allocation: if another group was collected, this
+//      group goes on to step 2/3;
+//   2. else, below LFTL_GC_FREE_LINE_THRESHOLD free superblocks ("no empty flash
+//      blocks"): GC the translation superblocks if they hold
+//      LFTL_GC_LINE_THRESHOLD superblocks, else the group with the most invalid
+//      pages among the groups that give a superblock back (see
+//      SelectVictimGroup);
+//   3. else take a free superblock.
+// Not in the paper, and how this code fills the gap:
+//   - the threshold values: the authors' repo values (free_line_threshold = 3,
+//     gc_threshold = 5);
+//   - "no empty blocks" is read as fewer than 3 free superblocks, so GC always
+//     has a superblock to write to, as the free superblock threshold of
+//     GreedyFTL and DFTL;
+//   - where translation pages live and how they are collected: the repo's way
+//     (trans_wp, batch_gtd_do_gc), see LFTL_TP_MAX_LINES and TpCollect;
+//   - what the group does after a threshold GC of another group: it takes a
+//     superblock;
+//   - under a free superblock shortage, a group with one superblock is not a
+//     victim (its GC frees no superblock);
+//   - a closed superblock without valid pages is freed at once, without GC
+//     (ReclaimIfEmpty).
+#ifndef LFTL_GC_FREE_LINE_THRESHOLD
+#define LFTL_GC_FREE_LINE_THRESHOLD		3
+#endif
 
 // 1: keep the full mapping table as a shadow (LOGICAL_SLICE_MAP on the board,
 // which is already allocated) and check every translation against it. A
@@ -97,9 +127,11 @@ typedef char lftlCheckLineFitsGroup[(LFTL_SLICES_PER_LINE == LFTL_SLICES_PER_GRO
 typedef char lftlCheckGroupSpan[(LFTL_GROUP_SPAN <= LFTL_SLICES_PER_GROUP) ? 1 : -1];
 typedef char lftlCheckCmtPowerOfTwo[((LFTL_CMT_CAPACITY & (LFTL_CMT_CAPACITY - 1)) == 0) ? 1 : -1];
 
-// Lines reserved for translation pages. 1843 live TPs fit in half a line, so
-// three lines (12288 slots) leave plenty of room for out-of-place updates.
-#define LFTL_TP_LINES					3
+// Translation pages are not given reserved lines. As in the authors' repo (its
+// trans_wp), they have their own current line taken from the common free list
+// when needed, and their lines go back to it after GC. This bounds the bookkeeping
+// array only; GC keeps the count near LFTL_GC_LINE_THRESHOLD.
+#define LFTL_TP_MAX_LINES				32
 
 // A model piece covers 64 LPNs and a group has 64 pieces, the same 64 LPNs per
 // piece as the paper's 8 pieces per 512-entry translation page.
