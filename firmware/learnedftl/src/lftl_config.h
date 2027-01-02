@@ -133,11 +133,18 @@ typedef char lftlCheckCmtPowerOfTwo[((LFTL_CMT_CAPACITY & (LFTL_CMT_CAPACITY - 1
 // array only; GC keeps the count near LFTL_GC_LINE_THRESHOLD.
 #define LFTL_TP_MAX_LINES				32
 
-// A model piece covers 64 LPNs and a group has 64 pieces, the same 64 LPNs per
-// piece as the paper's 8 pieces per 512-entry translation page.
-#define LFTL_PIECE_SHIFT				6
-#define LFTL_LPNS_PER_PIECE				(1 << LFTL_PIECE_SHIFT)
-#define LFTL_PIECES_PER_GROUP			(LFTL_SLICES_PER_GROUP >> LFTL_PIECE_SHIFT)
+// Pieces per model, N of the paper's <k, b, off>[N]. The same N for every model,
+// so a model has a fixed size (the paper: "an in-place update linear model can
+// always maintain a fixed space overhead"). Piece boundaries are not fixed: GC
+// training sets them (greedy linear regression) and sequential initialization
+// moves them.
+// The paper uses 8 pieces for a 512-entry translation page ("8 pieces are set by
+// default", Section IV-A), 64 LPNs per piece on average, and gives no rule for
+// choosing N. Here a model covers LFTL_GROUP_SPAN = 3776 LPNs, so the same ratio
+// gives 3776 / 64 = 59 pieces. Without a fixed N, a model could need up to one
+// piece per LPN, and all models together would be larger than the full mapping
+// table.
+#define LFTL_PIECES_PER_GROUP			59
 
 // Sequential initialization: shortest run worth replacing a piece's model for.
 #define LFTL_SEQ_MIN_RUN				2

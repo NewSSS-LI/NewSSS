@@ -68,6 +68,17 @@ superblock은 모든 채널/die에서 같은 번호의 block을 묶은 단위입
 - **저자 레포와 다른 점:** 저자 레포(`should_do_gc_v3`)는 translation superblock이 5개가 되면 free superblock 수와 상관없이 translation GC를 합니다. free superblock이 3개 미만일 때는 다 찬 순서로 첫 superblock(주인 그룹이 superblock 2개 이상)을 골라 대개 그 superblock 하나만 옮기고, 옮긴 page가 많은 범위만 다시 학습합니다(`line_do_gc`, `TRAIN_THRESHOLD`). 또 translation page 할당(`TpAllocSlice`)은 그룹 GC 안에서도 불리므로 translation GC만 합니다(재귀 방지). free superblock이 적을 때 translation superblock이 2개 이상이면 모읍니다. translation superblock은 32개(`LFTL_TP_MAX_LINES`, bookkeeping 한도)가 되면 free superblock이 많아도 모읍니다.
 - **확인:** PC 시뮬레이터(256 superblock, 2048 superblock) 통과(데이터 정합성 PASS, `modelRejected 0`). 보드(32GB 모드)에서 32GB 순차 쓰기 뒤 16KB random write 6GB를 fio verify로 확인해 오류 0(그룹 GC 1,085회, `modelRejected 0`).
 
+## 모델 piece (2026-12-31)
+
+모델은 논문(Section III-B)의 `<k, b, off>[N]` 배열과 bitmap입니다. piece 개수 N은 모든 모델에서 59로 고정하고(`LFTL_PIECES_PER_GROUP`), piece 경계는 학습으로 정합니다.
+
+- **N = 59:** 논문은 LPN 512개에 piece 8개(Section IV-A, "8 pieces are set by default")로, piece당 평균 64 LPN입니다. 이 보드의 그룹은 LPN 3,776개라 같은 비율이면 3,776 / 64 = 59입니다. 논문에 N을 고르는 기준은 없습니다. N을 고정하지 않으면 최악의 경우 모델 전체가 전체 mapping table보다 커집니다.
+- **예측식:** piece n의 LPN은 `ref + round(k[n] × x + b[n])`로 예측합니다. x는 그룹 시작 LPN부터 셉니다(논문의 y = k_n(LPN − LPNstart) + b_n).
+- **GC 학습:** valid LPN을 LPN 순서로 greedy linear regression으로 나눕니다(Section III-E2). 오차 한계는 0입니다(반올림한 예측이 정확해야 함. 논문에 값 없음). segment가 59개를 넘으면 맞히는 LPN이 가장 많은 59개를 남기고, 나머지 구간은 앞 piece 범위에 붙습니다(논문에 없음).
+- **순차 초기화:** 연속 구간의 시작 LPN이 속한 piece를, 구간 길이가 그 piece의 bitmap 1 개수보다 크면 새 선형 모델로 바꿉니다. 겹치는 다음 piece의 off는 구간 끝 다음으로 늘립니다(Section III-E1, Fig. 10). 바꾼 piece의 구간 밖 LPN은 bitmap 0이 되고, 범위가 0이 된 piece는 다음 GC까지 비워 둡니다(논문에 없음).
+- **크기:** 모델 하나 870B(ref 4B, off, k, b 59개씩 2B, bitmap 512B).
+- **확인:** 보드(32GB 모드)에서 32GB 순차 쓰기 뒤 16KB random write 6GB를 fio verify로 확인해 오류 0(`modelRejected 0`).
+
 ## 측정 권장안
 
 기존 조건(`bs=128k`, 2GB)은 요청 하나가 8개 슬라이스라 모델 효과가 잘 드러나지 않습니다. 논문의 효과를 보려면 작은 블록과 넓은 범위가 필요합니다.

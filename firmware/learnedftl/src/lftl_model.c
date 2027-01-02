@@ -4,42 +4,68 @@
 
 #include "lftl_model.h"
 
-#define PieceOf(x)		((x) >> LFTL_PIECE_SHIFT)
-#define RelOf(x)		((x) & (LFTL_LPNS_PER_PIECE - 1))
+#define N				LFTL_PIECES_PER_GROUP
 #define BitWord(x)		((x) >> 5)
 #define BitMask(x)		(1u << ((x) & 31))
 
-#define TOTAL_SLICES	((LFTL_NUM_LINES) * (LFTL_SLICES_PER_LINE))
+// Greedy fit tolerance: a point fits a linear model if the model's value rounds to it.
+// "Error bound 0" in the sense of the bitmap, which accepts only exact
+// predictions; the small margin keeps a value of exactly .5 out.
+#define FIT_DELTA		0.499f
 
-// y = k * rel + b in float32 from the stored float16 values, rounded half up
-// like the paper's prototype, then turned back into a VSA.
-static unsigned int PredictPiece(const LFTL_MODEL *model, unsigned int piece, unsigned int rel)
+static unsigned int PieceEnd(const LFTL_MODEL *model, unsigned int n)
 {
-	float y = (float)model->k[piece] * (float)rel + (float)model->b[piece];
+	return (n + 1 < N) ? model->off[n + 1] : LFTL_GROUP_SPAN;
+}
+
+// The piece whose range holds offset x: the last n with off[n] <= x. Pieces with
+// an empty range are skipped this way, since the next piece has the same off.
+static unsigned int PieceOf(const LFTL_MODEL *model, unsigned int x)
+{
+	unsigned int lo = 0, hi = N - 1;
+
+	while(lo < hi)
+	{
+		unsigned int mid = (lo + hi + 1) / 2;
+
+		if(model->off[mid] <= x)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+
+	return lo;
+}
+
+// ref + round(k[n] * x + b[n]) in float32 from the stored float16 values, or
+// VSA_NONE when the result leaves the superblock of ref.
+static unsigned int PredictWith(const LFTL_MODEL *model, unsigned int n, unsigned int x)
+{
+	float y = (float)model->k[n] * (float)x + (float)model->b[n];
 	int r;
-	long long vsa;
 
 	// Also rejects NaN and infinity, which a float16 overflow produces.
-	if((model->ref == VSA_NONE) || !((y > -(float)TOTAL_SLICES) && (y < (float)TOTAL_SLICES)))
+	if((model->ref == VSA_NONE) || !((y > -1.0f) && (y < (float)LFTL_SLICES_PER_LINE)))
 		return VSA_NONE;
 
 	r = (int)y;
 	if(y - (float)r >= 0.5f)
 		r++;
-	else if(y - (float)r < -0.5f)
-		r--;
-
-	vsa = (long long)model->ref + r;
-	if((vsa < 0) || (vsa >= TOTAL_SLICES))
+	if(r >= LFTL_SLICES_PER_LINE)
 		return VSA_NONE;
 
-	return (unsigned int)vsa;
+	return model->ref + (unsigned int)r;
 }
 
-// Offset of vsa from the model's starting VSA, as the float the model fits.
-static float OffsetFromRef(const LFTL_MODEL *model, unsigned int vsa)
+static unsigned int CountBits(const LFTL_MODEL *model, unsigned int from, unsigned int to)
 {
-	return (float)(int)(vsa - model->ref);
+	unsigned int x, count = 0;
+
+	for(x = from; x < to; x++)
+		if(model->bitmap[BitWord(x)] & BitMask(x))
+			count++;
+
+	return count;
 }
 
 void LftlModelReset(P_LFTL_MODEL model)
@@ -47,8 +73,12 @@ void LftlModelReset(P_LFTL_MODEL model)
 	unsigned int i;
 
 	model->ref = VSA_NONE;
-	for(i = 0; i < LFTL_PIECES_PER_GROUP; i++)
+	// Until the first GC, pieces split the group evenly, as the authors' repo
+	// initializes its models (ssd_init_all_models), so sequential initialization
+	// has pieces to replace in every part of the group.
+	for(i = 0; i < N; i++)
 	{
+		model->off[i] = (unsigned short)(i * LFTL_GROUP_SPAN / N);
 		model->k[i] = (_Float16)1.0f;
 		model->b[i] = (_Float16)0.0f;
 	}
@@ -59,7 +89,7 @@ void LftlModelReset(P_LFTL_MODEL model)
 unsigned int LftlModelLookup(const LFTL_MODEL *model, unsigned int x)
 {
 	if(model->bitmap[BitWord(x)] & BitMask(x))
-		return PredictPiece(model, PieceOf(x), RelOf(x));
+		return PredictWith(model, PieceOf(model, x), x);
 
 	return VSA_NONE;
 }
@@ -69,144 +99,222 @@ void LftlModelClearBit(P_LFTL_MODEL model, unsigned int x)
 	model->bitmap[BitWord(x)] &= ~BitMask(x);
 }
 
+// Sequential initialization (Section III-E1). The paper's steps for a run of L
+// contiguous LPN-PPN mappings from LPNstart to LPNend:
+//   1. clear the bits of the written LPNs (done by the caller, LftlModelClearBit);
+//   2. build y = x over the run;
+//   3. locate the piece by LPNstart and LPNend and count its valid LPNs, Lold,
+//      in the bitmap;
+//   4. if Lold < L, replace the piece's linear model in place; a next piece whose range
+//      now overlaps gets its off increased until there is no overlap (Fig. 10),
+//      and the bitmap is updated from the new model.
+// This firmware calls it on every page write, so the run grows one LPN at a time.
+// Not in the paper, and how this code fills the gap:
+//   - a run over several pieces: the piece that holds LPNstart is replaced;
+//   - LPNs of the replaced piece outside the run: the new model does not predict
+//     them, so their bits are cleared (the paper accepts the loss by replacing
+//     only when Lold < L);
+//   - a piece whose whole range the run covers: its range becomes empty and it
+//     stays unused until the next GC (N is fixed, so it cannot be removed);
+//   - the run is tracked per group across NVMe requests, not per request, and
+//     runs shorter than LFTL_SEQ_MIN_RUN are ignored;
+//   - if float16 cannot hold the new b exactly, the old model is kept.
 void LftlModelOnWrite(P_LFTL_MODEL model, unsigned int x, unsigned int runStart, unsigned int vsa)
 {
-	unsigned int piece = PieceOf(x);
-	unsigned int rel = RelOf(x);
-	unsigned int pieceStart = piece << LFTL_PIECE_SHIFT;
-	unsigned int first = (runStart > pieceStart) ? runStart : pieceStart;
-	unsigned int runLen = x - first + 1;
-	unsigned int word = BitWord(pieceStart);
-	unsigned int oldValid, i;
+	unsigned int p = PieceOf(model, x);
+	unsigned int runLen = x - runStart + 1;
+	unsigned int start, end, oldValid, i;
 	_Float16 oldK, oldB;
 
-	// A group that never trained counts from the line it is writing into.
+	// A group that never trained counts from the superblock it is writing into.
 	if(model->ref == VSA_NONE)
 		model->ref = vsa - vsa % LFTL_SLICES_PER_LINE;
 
-	// The current parameters already predict this write.
-	if(PredictPiece(model, piece, rel) == vsa)
+	// The current model of the piece already predicts this write.
+	if(PredictWith(model, p, x) == vsa)
 	{
 		model->bitmap[BitWord(x)] |= BitMask(x);
 		return;
 	}
 
-	// Paper's step 4: replace the model only if the run beats what it serves now.
-	oldValid = __builtin_popcount(model->bitmap[word]) + __builtin_popcount(model->bitmap[word + 1]);
-	if((runLen < LFTL_SEQ_MIN_RUN) || (runLen <= oldValid))
+	if(runLen < LFTL_SEQ_MIN_RUN)
 		return;
 
-	// y = x + b through this write. If float16 cannot hold b exactly, the new
-	// model would predict nothing, so the old one is kept.
-	oldK = model->k[piece];
-	oldB = model->b[piece];
-	model->k[piece] = (_Float16)1.0f;
-	model->b[piece] = (_Float16)(OffsetFromRef(model, vsa) - (float)rel);
-	if(PredictPiece(model, piece, rel) != vsa)
+	// Step 3: the piece that holds LPNstart.
+	p = PieceOf(model, runStart);
+	start = model->off[p];
+	end = PieceEnd(model, p);
+
+	// The run continues past the end of a piece whose model already describes it:
+	// only the boundary moves (no new model, nothing to compare).
+	if(PredictWith(model, p, x) != vsa)
 	{
-		model->k[piece] = oldK;
-		model->b[piece] = oldB;
-		return;
+		// Step 4: replace only if the run serves more LPNs than the piece now does.
+		// The run's own LPNs already have bits only where the piece predicts them.
+		oldValid = CountBits(model, start, end);
+		if(runLen <= oldValid)
+			return;
+
+		// y = x + b through this write. If float16 cannot hold b exactly, the new
+		// model would predict nothing, so the old one is kept.
+		oldK = model->k[p];
+		oldB = model->b[p];
+		model->k[p] = (_Float16)1.0f;
+		model->b[p] = (_Float16)((float)(int)(vsa - model->ref) - (float)x);
+		if(PredictWith(model, p, x) != vsa)
+		{
+			model->k[p] = oldK;
+			model->b[p] = oldB;
+			return;
+		}
+
+		// The new model serves the run only: the rest of the piece loses its bits.
+		for(i = start; i < end; i++)
+			LftlModelClearBit(model, i);
 	}
 
-	model->bitmap[word] = 0;
-	model->bitmap[word + 1] = 0;
-	for(i = first; i <= x; i++)
-		if(PredictPiece(model, piece, RelOf(i)) == vsa - (x - i))
+	// Fig. 10: following pieces that overlap the run start right after it.
+	for(i = p + 1; (i < N) && (model->off[i] <= x); i++)
+		model->off[i] = (unsigned short)(x + 1);
+
+	for(i = runStart; i <= x; i++)
+		if(PredictWith(model, p, i) == vsa - (x - i))
 			model->bitmap[BitWord(i)] |= BitMask(i);
+}
+
+// Greedy linear regression (Section III-E2, step 3) over the group's valid
+// mappings in LPN order: a segment starts at a point and takes the following
+// points as long as one linear function through the first point passes within
+// FIT_DELTA of all of them (the feasible slopes form a cone that shrinks with
+// every point); the first point that does not fit starts the next segment.
+// Not in the paper, and how this code fills the gap:
+//   - the error bound: FIT_DELTA, i.e. the rounded prediction is exact (the
+//     paper gives no value, and the bitmap accepts only exact predictions);
+//   - more segments than N: the N segments with the most points are kept; the points of
+//     the others fall into the range of the kept piece before them (the first
+//     kept piece starts at offset 0) and get a bit only if that piece's model happens to
+//     predict them. The authors' repo does no greedy fit: it splits the sorted
+//     valid LPNs into 8 parts of equal count and fits each by least squares
+//     (model_training);
+//   - fewer segments than N: the remaining pieces get an empty range at the end of
+//     the group;
+//   - the slope is the middle of the cone, stored as float16, and b is computed
+//     from the stored slope. Rounding k and b to float16 can still move a
+//     prediction; step 4 then gives that LPN no bit.
+
+static unsigned short segStart[LFTL_SLICES_PER_GROUP];
+static unsigned short segCount[LFTL_SLICES_PER_GROUP];
+static _Float16 segK[LFTL_SLICES_PER_GROUP];
+static _Float16 segB[LFTL_SLICES_PER_GROUP];
+static unsigned char segKeep[LFTL_SLICES_PER_GROUP];
+
+static void CloseSegment(unsigned int s, unsigned int x0, float y0, float lo, float hi, unsigned int count)
+{
+	float k = (count == 1) ? 1.0f : (lo + hi) * 0.5f;
+	_Float16 k16 = (_Float16)k;
+
+	segStart[s] = (unsigned short)x0;
+	segCount[s] = (unsigned short)count;
+	segK[s] = k16;
+	segB[s] = (_Float16)(y0 - (float)k16 * (float)x0);
 }
 
 unsigned int LftlModelTrain(P_LFTL_MODEL model, const unsigned int *map, unsigned int ref)
 {
-	unsigned int piece, rel, predictable = 0;
+	unsigned int x, s, n, segs = 0, kept, predictable = 0;
+	unsigned int x0 = 0, count = 0;
+	float y0 = 0, lo = 0, hi = 0;
 
 	LftlModelReset(model);
 	if(ref == VSA_NONE)
 		return 0;
 	model->ref = ref;
 
-	for(piece = 0; piece < LFTL_PIECES_PER_GROUP; piece++)
+	// Steps 1 and 3: map is indexed by LPN, so the points are already sorted.
+	for(x = 0; x < LFTL_GROUP_SPAN; x++)
 	{
-		const unsigned int *pieceMap = &map[piece << LFTL_PIECE_SHIFT];
-		unsigned int n = 0, firstRel = 0, prevRel = 0, prevVsa = 0;
-		unsigned int runLen = 0, bestRunLen = 0, bestRunBase = 0;
-		unsigned int fitHits = 0;
-		float sumX = 0, sumY = 0, sumXX = 0, sumXY = 0, firstY = 0, den, k, b;
+		float y, dx, a, c;
 
-		// Step 1: map is indexed by LPN, so the points are already sorted.
-		for(rel = 0; rel < LFTL_LPNS_PER_PIECE; rel++)
-		{
-			unsigned int vsa = pieceMap[rel];
-			float x = (float)rel, y;
-
-			if(vsa == VSA_NONE)
-				continue;
-
-			y = OffsetFromRef(model, vsa);
-			if(n == 0)
-			{
-				firstRel = rel;
-				firstY = y;
-			}
-			n++;
-			sumX += x;
-			sumY += y;
-			sumXX += x * x;
-			sumXY += x * y;
-
-			if((runLen != 0) && (rel == prevRel + 1) && (vsa == prevVsa + 1))
-				runLen++;
-			else
-				runLen = 1;
-			if(runLen > bestRunLen)
-			{
-				bestRunLen = runLen;
-				bestRunBase = vsa - rel;
-			}
-			prevRel = rel;
-			prevVsa = vsa;
-		}
-
-		if(n == 0)
+		if(map[x] == VSA_NONE)
 			continue;
+		y = (float)(int)(map[x] - ref);
 
-		// Step 3: least squares fit in float32, the same formula as the paper's
-		// prototype (LeastSquareNew).
-		den = (float)n * sumXX - sumX * sumX;
-		if(den == 0.0f)
+		if(count != 0)
 		{
-			k = 1.0f;
-			b = firstY - (float)firstRel;
-		}
-		else
-		{
-			k = ((float)n * sumXY - sumX * sumY) / den;
-			b = (sumXX * sumY - sumX * sumXY) / den;
-		}
-		model->k[piece] = (_Float16)k;
-		model->b[piece] = (_Float16)b;
-
-		// Step 4: evaluate with the stored float16 values. Only exact predictions get a bit.
-		for(rel = 0; rel < LFTL_LPNS_PER_PIECE; rel++)
-			if((pieceMap[rel] != VSA_NONE) && (PredictPiece(model, piece, rel) == pieceMap[rel]))
-				fitHits++;
-
-		// With LPN holes a fit can land between the runs and predict almost
-		// nothing. y = x + b on the longest run is then the better model.
-		if(bestRunLen > fitHits)
-		{
-			model->k[piece] = (_Float16)1.0f;
-			model->b[piece] = (_Float16)OffsetFromRef(model, bestRunBase);
-		}
-
-		for(rel = 0; rel < LFTL_LPNS_PER_PIECE; rel++)
-			if((pieceMap[rel] != VSA_NONE) && (PredictPiece(model, piece, rel) == pieceMap[rel]))
+			dx = (float)(x - x0);
+			a = (y - FIT_DELTA - y0) / dx;
+			c = (y + FIT_DELTA - y0) / dx;
+			if(count == 1)
 			{
-				unsigned int x = (piece << LFTL_PIECE_SHIFT) + rel;
-
-				model->bitmap[BitWord(x)] |= BitMask(x);
-				predictable++;
+				lo = a;
+				hi = c;
+				count++;
+				continue;
 			}
+			if((a <= hi) && (c >= lo))
+			{
+				if(a > lo)
+					lo = a;
+				if(c < hi)
+					hi = c;
+				count++;
+				continue;
+			}
+			CloseSegment(segs++, x0, y0, lo, hi, count);
+		}
+		x0 = x;
+		y0 = y;
+		count = 1;
+	}
+	if(count != 0)
+		CloseSegment(segs++, x0, y0, lo, hi, count);
+
+	if(segs == 0)
+		return 0;
+
+	// Keep the N segments with the most points (all of them if there are fewer).
+	for(s = 0; s < segs; s++)
+		segKeep[s] = (segs <= N);
+	if(segs > N)
+		for(kept = 0; kept < N; kept++)
+		{
+			unsigned int best = segs;
+
+			for(s = 0; s < segs; s++)
+				if(!segKeep[s] && ((best == segs) || (segCount[s] > segCount[best])))
+					best = s;
+			segKeep[best] = 1;
+		}
+
+	n = 0;
+	for(s = 0; s < segs; s++)
+		if(segKeep[s])
+		{
+			model->off[n] = (n == 0) ? 0 : segStart[s];
+			model->k[n] = segK[s];
+			model->b[n] = segB[s];
+			n++;
+		}
+	for(; n < N; n++)
+	{
+		model->off[n] = LFTL_GROUP_SPAN;
+		model->k[n] = (_Float16)1.0f;
+		model->b[n] = (_Float16)0.0f;
+	}
+
+	// Step 4: evaluate with the stored values. Only exact predictions get a bit.
+	n = 0;
+	for(x = 0; x < LFTL_GROUP_SPAN; x++)
+	{
+		if(map[x] == VSA_NONE)
+			continue;
+		while((n + 1 < N) && (model->off[n + 1] <= x))
+			n++;
+		if(PredictWith(model, n, x) == map[x])
+		{
+			model->bitmap[BitWord(x)] |= BitMask(x);
+			predictable++;
+		}
 	}
 
 	return predictable;
